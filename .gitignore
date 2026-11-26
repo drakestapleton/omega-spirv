@@ -1,0 +1,10 @@
+build/
+*.spv
+*.bin
+*.egp2
+*.egp3
+*.cert
+*.err
+*.log
+*.tmp
+.DS_Store

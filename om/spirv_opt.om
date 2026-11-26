@@ -1,0 +1,953 @@
+note SPDX-License-Identifier: Apache-2.0
+note om/spirv_opt.om: Proof-carrying SPIR-V 1.3 Vulkan GLCompute & SPIR-V 1.0 OpenCL Kernel
+note binary inspector, algebraic/cost analyzer, contraction-policy guard, and EGP3-compatible
+note verification summary emitter in pure seeded OM-2.
+note
+note Behavior:
+note   1. Reads IN.spv and validates header (magic 0x07230203, SPIR-V version 1.0..1.6,
+note      ID bound 1..4096, schema=0) and word alignment fail-closed.
+note   2. Walks every instruction: verifies framing, SSA result-ID bounds & uniqueness,
+note      memory model (OpenCL Physical64 vs Vulkan Logical GLSL450), capabilities,
+note      entry point execution model (Kernel=6 vs GLCompute=5), CFG block/label closure,
+note      and contraction guards (ExecutionMode ContractionOff=31 for OpenCL;
+note      Decoration NoContraction=42 for Vulkan). Profile violations fail closed.
+note   3. Performs algebraic & cost-model analysis over arithmetic/memory ops, detecting
+note      FMA contraction candidates (OpFMul feeding OpFAdd/OpFSub) and integer algebraic
+note      identities, and strictly enforcing NoContraction / ContractionOff boundaries.
+note   4. Passes strictly verified modules through bit-intact to OUT.spv (zero FMA
+note      contraction when NoContraction/ContractionOff forbids it; 0-ULP bit preservation)
+note      and emits an EGP3-compatible verification summary on stdout (and optionally a
+note      64-byte binary EGP3 summary certificate to CERT_OUT).
+note   5. On ANY malformed, truncated, or profile-violating input, refuses fail-closed
+note      (exit 1) and NEVER writes OUT.spv or CERT_OUT.
+note
+note Usage:
+note   spirv_opt IN.spv OUT.spv [CERT.egp3]
+note Exit: 0 verified & emitted; 1 malformed/invalid SPIR-V (fail-closed); 2 usage; 3 I/O error.
+om2
+
+text tuse "usage: spirv_opt IN.spv OUT.spv [CERT.egp3]\n"
+text tio "spirv_opt: I/O error\n"
+text te_hdr "spirv_opt: REFUSE bad SPIR-V header, size, or magic\n"
+text te_frm "spirv_opt: REFUSE truncated or malformed instruction framing\n"
+text te_id "spirv_opt: REFUSE invalid or duplicate SSA id\n"
+text te_prof "spirv_opt: REFUSE profile, capability, or contraction decoration violation\n"
+text te_cfg "spirv_opt: REFUSE invalid function or CFG block structure\n"
+text te_ep "spirv_opt: REFUSE missing or undefined entry point\n"
+
+text ts_pre "EGP3_SPIRV_OPT status=PASS profile="
+text ts_vk "vk"
+text ts_cl "cl"
+text ts_ver " ver="
+text ts_dot "."
+text ts_w " words="
+text ts_ids " ids="
+text ts_fop " fops="
+text ts_iop " iops="
+text ts_fc " fma_cand="
+text ts_fb " fma_blocked="
+text ts_ai " alg_id="
+text ts_grd " guard="
+text ts_gnc "NoContraction"
+text ts_gco "ContractionOff"
+text ts_gno "none"
+text ts_ncd " nocon_decs="
+text ts_cb " cost_before="
+text ts_ca " cost_after="
+text ts_pt " passthrough=bit_exact fnv64="
+text ts_hex "0123456789abcdef"
+text ts_nl "\n"
+
+const MAXIDS ulong 4096
+const MAXBYTES ulong 65536
+const FNV_OFF ulong 0xcbf29ce484222325
+const FNV_PRIME ulong 0x100000001b3
+
+global gspv uchar 65536
+global gw uint 16384
+global gdef uchar 4096
+global gneed uchar 4096
+global gnocon uchar 4096
+global gisconst uchar 4096
+global gidop uint 4096
+global gconst uint 4096
+global gpath uchar 4096
+global gob uchar 512
+global gcert uchar 64
+
+note gst slots:
+note   0  profile (0 unknown, 1 cl, 2 vk)
+note   1  nwords
+note   2  id_bound
+note   3  caps_mask (bit0=Shader, bit1=Addresses, bit2=Kernel, bit3=Int64)
+note   4  mem_seen
+note   5  ep_seen
+note   6  ep_fn
+note   7  in_fn
+note   8  blk_state (0 params, 1 open, 2 term)
+note   9  expect_brc (1 after SelectionMerge/LoopMerge)
+note   10 has_contraction_off
+note   11 nocon_decs_count
+note   12 fops
+note   13 iops
+note   14 fma_cand
+note   15 fma_blocked
+note   16 alg_id
+note   17 cost_before
+note   18 nbytes
+note   19 out_fill
+note   20 fnv64
+global gst ulong 24
+
+fn fail code int msg view uchar * to void
+n = write 2 msg 0 len msg
+exit code
+end
+
+fn oc b uchar to void
+f = get gst 19
+if lt f 512
+put gob f b
+put gst 19 add f 1
+end
+end
+
+fn ot t view uchar * to void
+for i ulong len t bound 128
+oc get t i
+end
+end
+
+fn odec v ulong to void
+d = new uchar 24 0
+k = ulong 0
+x = v
+while true bound 24
+put d k uchar add rem x 10 48
+k = add k 1
+x = div x 10
+if eq x 0
+break
+end
+end
+for i ulong k bound 24
+oc get d sub sub k i 1
+end
+end
+
+fn ohex64 v ulong to void
+for i ulong 16
+sh = mul sub 15 i 4
+nib = and shr v sh 15
+oc get ts_hex nib
+end
+end
+
+fn spvu32 i ulong to uint
+o = mul i 4
+v = uint 0
+for k ulong 4
+v = or v shl uint get gspv add o k mul uint k 8
+end
+ret v
+end
+
+fn putcert32 o ulong v ulong to void
+put gcert o uchar and v 255
+put gcert add o 1 uchar and shr v 8 255
+put gcert add o 2 uchar and shr v 16 255
+put gcert add o 3 uchar and shr v 24 255
+end
+
+fn putcert64 o ulong v ulong to void
+putcert32 o and v 4294967295
+putcert32 add o 4 shr v 32
+end
+
+fn readspv ai ulong to void
+n = argread ai gpath 0 len gpath
+if le n 0
+fail 2 tuse
+end
+fd = fopen gpath 0 ulong n 0 0
+if lt fd 0
+fail 3 tio
+end
+sz = fseek int fd 0 2
+if or lt sz 20 gt sz long MAXBYTES
+c = fclose int fd
+fail 1 te_hdr
+end
+if ne rem ulong sz 4 0
+c = fclose int fd
+fail 1 te_hdr
+end
+r = pread int fd gspv 0 ulong sz 0
+c = fclose int fd
+if ne r sz
+fail 3 tio
+end
+put gst 18 ulong sz
+nw = div ulong sz 4
+put gst 1 nw
+for i ulong nw bound 16384
+put gw i spvu32 i
+end
+end
+
+fn write_spv ai ulong to void
+n = argread ai gpath 0 len gpath
+if le n 0
+fail 2 tuse
+end
+fd = fopen gpath 0 ulong n 577 420
+if lt fd 0
+fail 3 tio
+end
+nb = get gst 18
+w = write int fd gspv 0 nb
+c = fclose int fd
+if ne w long nb
+fail 3 tio
+end
+end
+
+fn write_cert ai ulong to void
+n = argread ai gpath 0 len gpath
+if le n 0
+fail 2 tuse
+end
+fd = fopen gpath 0 ulong n 577 420
+if lt fd 0
+fail 3 tio
+end
+w = write int fd gcert 0 64
+c = fclose int fd
+if ne w 64
+fail 3 tio
+end
+end
+
+fn compute_fnv64 to void
+h = FNV_OFF
+nb = get gst 18
+for i ulong nb bound 65536
+h = xor h ulong get gspv i
+h = mul h FNV_PRIME
+end
+put gst 20 h
+end
+
+fn chk_id id uint to void
+if or eq id 0 ge ulong id get gst 2
+fail 1 te_id
+end
+end
+
+fn def_id id uint kind uchar to void
+chk_id id
+if ne get gdef ulong id 0
+fail 1 te_id
+end
+put gdef ulong id kind
+end
+
+fn need_lbl id uint to void
+chk_id id
+put gneed ulong id 1
+end
+
+fn add_cost c ulong to void
+put gst 17 add get gst 17 c
+end
+
+fn chk_header to void
+if ne get gw 0 0x07230203
+fail 1 te_hdr
+end
+ver = get gw 1
+if or lt ver 0x00010000 gt ver 0x00010600
+fail 1 te_hdr
+end
+if or ne and ver 255 0 ne shr ver 24 0
+fail 1 te_hdr
+end
+bnd = ulong get gw 3
+if or eq bnd 0 gt bnd MAXIDS
+fail 1 te_hdr
+end
+if ne get gw 4 0
+fail 1 te_hdr
+end
+put gst 2 bnd
+end
+
+fn chk_cap cap uint to void
+m = get gst 3
+if eq cap 1
+put gst 3 or m 1
+end
+if eq cap 4
+put gst 3 or m 2
+end
+if eq cap 6
+put gst 3 or m 4
+end
+if eq cap 11
+put gst 3 or m 8
+end
+end
+
+fn chk_memmodel addr uint mem uint to void
+if ne get gst 4 0
+fail 1 te_prof
+end
+put gst 4 1
+ver = get gw 1
+if and eq addr 2 eq mem 2
+if gt ver 0x00010400
+fail 1 te_hdr
+end
+put gst 0 1
+ret
+end
+if and eq addr 0 eq mem 1
+if gt ver 0x00010300
+fail 1 te_hdr
+end
+put gst 0 2
+ret
+end
+fail 1 te_prof
+end
+
+fn chk_ep em uint fnid uint to void
+chk_id fnid
+prof = get gst 0
+if eq prof 1
+if ne em 6
+fail 1 te_prof
+end
+end
+if eq prof 2
+if ne em 5
+fail 1 te_prof
+end
+end
+put gst 5 1
+put gst 6 ulong fnid
+end
+
+fn chk_execmode mode uint to void
+if eq mode 31
+if eq get gst 0 2
+fail 1 te_prof
+end
+put gst 10 1
+end
+end
+
+fn chk_decor tid uint dec uint to void
+if eq dec 42
+if eq get gst 0 1
+fail 1 te_prof
+end
+put gnocon ulong tid 1
+put gst 11 add get gst 11 1
+end
+end
+
+fn is_type_op op uint to bool
+if eq op 19
+ret true
+end
+if eq op 20
+ret true
+end
+if eq op 21
+ret true
+end
+if eq op 22
+ret true
+end
+if eq op 23
+ret true
+end
+if eq op 24
+ret true
+end
+if eq op 28
+ret true
+end
+if eq op 29
+ret true
+end
+if eq op 30
+ret true
+end
+if eq op 32
+ret true
+end
+ret eq op 33
+end
+
+fn is_debug_or_ext op uint to bool
+if or eq op 3 eq op 4
+ret true
+end
+if or eq op 5 eq op 6
+ret true
+end
+if or eq op 7 eq op 8
+ret true
+end
+if or eq op 10 eq op 317
+ret true
+end
+ret false
+end
+
+fn chk_global_op op uint p ulong wc ulong to void
+if is_debug_or_ext op
+ret
+end
+if eq op 17
+if ne wc 2
+fail 1 te_frm
+end
+chk_cap get gw add p 1
+ret
+end
+if eq op 11
+if lt wc 3
+fail 1 te_frm
+end
+def_id get gw add p 1 4
+ret
+end
+if eq op 14
+if ne wc 3
+fail 1 te_frm
+end
+chk_memmodel get gw add p 1 get gw add p 2
+ret
+end
+if eq op 15
+if lt wc 4
+fail 1 te_frm
+end
+chk_ep get gw add p 1 get gw add p 2
+ret
+end
+if eq op 16
+if lt wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+chk_execmode get gw add p 2
+ret
+end
+if eq op 71
+if lt wc 3
+fail 1 te_frm
+end
+tid = get gw add p 1
+chk_id tid
+chk_decor tid get gw add p 2
+ret
+end
+if eq op 72
+if lt wc 4
+fail 1 te_frm
+end
+chk_id get gw add p 1
+ret
+end
+if is_type_op op
+if lt wc 2
+fail 1 te_frm
+end
+def_id get gw add p 1 1
+ret
+end
+if or eq op 41 eq op 42
+if ne wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+def_id get gw add p 2 2
+ret
+end
+if eq op 43
+if lt wc 4
+fail 1 te_frm
+end
+chk_id get gw add p 1
+rid = get gw add p 2
+def_id rid 2
+put gidop ulong rid 43
+put gisconst ulong rid 1
+put gconst ulong rid get gw add p 3
+ret
+end
+if or eq op 44 or eq op 46 eq op 50
+if lt wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+def_id get gw add p 2 2
+ret
+end
+if eq op 59
+if lt wc 4
+fail 1 te_frm
+end
+chk_id get gw add p 1
+def_id get gw add p 2 3
+ret
+end
+fail 1 te_frm
+end
+
+fn is_const_eq id uint want uint to bool
+if eq get gisconst ulong id 1
+ret eq get gconst ulong id want
+end
+ret false
+end
+
+fn analyze_fma rid uint a uint b uint to void
+ma = eq get gidop ulong a 133
+mb = eq get gidop ulong b 133
+if not or ma mb
+ret
+end
+put gst 14 add get gst 14 1
+forb = eq get gst 10 1
+if eq get gnocon ulong rid 1
+forb = true
+end
+if and ma eq get gnocon ulong a 1
+forb = true
+end
+if and mb eq get gnocon ulong b 1
+forb = true
+end
+if forb
+put gst 15 add get gst 15 1
+end
+end
+
+fn analyze_value_op op uint p ulong wc ulong rid uint to void
+put gidop ulong rid op
+if or eq op 129 eq op 131
+put gst 12 add get gst 12 1
+add_cost 2
+if ge wc 5
+a = get gw add p 3
+b = get gw add p 4
+chk_id a
+chk_id b
+analyze_fma rid a b
+end
+ret
+end
+if eq op 133
+put gst 12 add get gst 12 1
+add_cost 3
+ret
+end
+if or eq op 136 eq op 12
+put gst 12 add get gst 12 1
+add_cost 8
+ret
+end
+if eq op 128
+put gst 13 add get gst 13 1
+add_cost 2
+if ge wc 5
+a = get gw add p 3
+b = get gw add p 4
+chk_id a
+chk_id b
+if or is_const_eq a 0 is_const_eq b 0
+put gst 16 add get gst 16 1
+end
+end
+ret
+end
+if eq op 130
+put gst 13 add get gst 13 1
+add_cost 2
+if ge wc 5
+b = get gw add p 4
+chk_id b
+if is_const_eq b 0
+put gst 16 add get gst 16 1
+end
+end
+ret
+end
+if eq op 132
+put gst 13 add get gst 13 1
+add_cost 3
+if ge wc 5
+a = get gw add p 3
+b = get gw add p 4
+chk_id a
+chk_id b
+hit = false
+if is_const_eq a 1
+hit = true
+end
+if is_const_eq b 1
+hit = true
+end
+if is_const_eq a 0
+hit = true
+end
+if is_const_eq b 0
+hit = true
+end
+if hit
+put gst 16 add get gst 16 1
+end
+end
+ret
+end
+if or eq op 134 eq op 135
+put gst 13 add get gst 13 1
+add_cost 8
+ret
+end
+if eq op 137
+put gst 13 add get gst 13 1
+add_cost 8
+ret
+end
+if eq op 199
+put gst 13 add get gst 13 1
+add_cost 1
+if ge wc 5
+a = get gw add p 3
+b = get gw add p 4
+chk_id a
+chk_id b
+if eq a b
+put gst 16 add get gst 16 1
+end
+end
+ret
+end
+if or eq op 194 eq op 195
+put gst 13 add get gst 13 1
+add_cost 1
+ret
+end
+if or eq op 196 eq op 197
+put gst 13 add get gst 13 1
+add_cost 1
+ret
+end
+if eq op 198
+put gst 13 add get gst 13 1
+add_cost 1
+ret
+end
+if eq op 61
+add_cost 4
+ret
+end
+add_cost 1
+end
+
+fn chk_fn_op op uint p ulong wc ulong to void
+if or eq op 8 eq op 317
+ret
+end
+if eq get gst 9 1
+if and ne op 250 and ne op 251 ne op 249
+fail 1 te_cfg
+end
+put gst 9 0
+end
+if eq op 55
+if or ne wc 3 ne get gst 8 0
+fail 1 te_cfg
+end
+chk_id get gw add p 1
+def_id get gw add p 2 6
+ret
+end
+if eq op 248
+if ne wc 2
+fail 1 te_frm
+end
+if eq get gst 8 1
+fail 1 te_cfg
+end
+def_id get gw add p 1 7
+put gst 8 1
+ret
+end
+if ne get gst 8 1
+fail 1 te_cfg
+end
+if or eq op 247 eq op 246
+if lt wc 3
+fail 1 te_frm
+end
+need_lbl get gw add p 1
+put gst 9 1
+ret
+end
+if eq op 249
+if ne wc 2
+fail 1 te_frm
+end
+need_lbl get gw add p 1
+put gst 8 2
+ret
+end
+if eq op 250
+if lt wc 4
+fail 1 te_frm
+end
+chk_id get gw add p 1
+need_lbl get gw add p 2
+need_lbl get gw add p 3
+put gst 8 2
+ret
+end
+if eq op 251
+if lt wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+need_lbl get gw add p 2
+put gst 8 2
+ret
+end
+if or eq op 253 or eq op 255 eq op 252
+if ne wc 1
+fail 1 te_frm
+end
+put gst 8 2
+ret
+end
+if eq op 254
+if ne wc 2
+fail 1 te_frm
+end
+chk_id get gw add p 1
+put gst 8 2
+ret
+end
+if eq op 62
+if lt wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+chk_id get gw add p 2
+add_cost 4
+ret
+end
+if eq op 63
+if lt wc 3
+fail 1 te_frm
+end
+chk_id get gw add p 1
+chk_id get gw add p 2
+add_cost 4
+ret
+end
+if lt wc 4
+fail 1 te_frm
+end
+chk_id get gw add p 1
+rid = get gw add p 2
+def_id rid 8
+analyze_value_op op p wc rid
+end
+
+fn chk_labels to void
+bnd = get gst 2
+for i ulong bnd bound 4096
+if eq get gneed i 1
+if ne get gdef i 7
+fail 1 te_cfg
+end
+put gneed i 0
+end
+end
+end
+
+fn verify_and_analyze to void
+chk_header
+nw = get gst 1
+p = ulong 5
+while lt p nw bound 16384
+hd = get gw p
+wc = ulong shr hd 16
+op = and hd 65535
+if or eq wc 0 gt add p wc nw
+fail 1 te_frm
+end
+if eq op 54
+if or ne get gst 7 0 ne wc 5
+fail 1 te_cfg
+end
+chk_id get gw add p 1
+def_id get gw add p 2 5
+chk_id get gw add p 4
+put gst 7 1
+put gst 8 0
+put gst 9 0
+p = add p wc
+continue
+end
+if eq op 56
+if ne get gst 7 1
+fail 1 te_cfg
+end
+if ne wc 1
+fail 1 te_cfg
+end
+if ne get gst 8 2
+fail 1 te_cfg
+end
+if ne get gst 9 0
+fail 1 te_cfg
+end
+chk_labels
+put gst 7 0
+p = add p wc
+continue
+end
+if eq get gst 7 1
+chk_fn_op op p wc
+else
+chk_global_op op p wc
+end
+p = add p wc
+end
+if ne get gst 7 0
+fail 1 te_cfg
+end
+if eq get gst 4 0
+fail 1 te_cfg
+end
+if eq get gst 5 0
+fail 1 te_cfg
+end
+if ne get gdef get gst 6 5
+fail 1 te_ep
+end
+caps = get gst 3
+if eq get gst 0 1
+if ne and caps 14 14
+fail 1 te_prof
+end
+end
+if eq get gst 0 2
+if eq and caps 1 0
+fail 1 te_prof
+end
+end
+end
+
+fn build_cert to void
+put gcert 0 69
+put gcert 1 71
+put gcert 2 80
+put gcert 3 51
+putcert32 4 1
+putcert32 8 get gst 0
+putcert32 12 ulong get gw 1
+putcert32 16 get gst 1
+putcert32 20 get gst 2
+gf = ulong 0
+if eq get gst 10 1
+gf = or gf 1
+end
+if gt get gst 11 0
+gf = or gf 2
+end
+putcert32 24 gf
+putcert32 28 get gst 11
+putcert32 32 get gst 14
+putcert32 36 get gst 15
+putcert32 40 get gst 16
+putcert32 44 get gst 17
+putcert32 48 get gst 17
+putcert32 52 1
+putcert64 56 get gst 20
+end
+
+fn emit_summary to void
+ot ts_pre
+if eq get gst 0 2
+ot ts_vk
+else
+ot ts_cl
+end
+ot ts_ver
+ver = ulong get gw 1
+odec and shr ver 16 255
+ot ts_dot
+odec and shr ver 8 255
+ot ts_w
+odec get gst 1
+ot ts_ids
+odec get gst 2
+ot ts_fop
+odec get gst 12
+ot ts_iop
+odec get gst 13
+ot ts_fc
+odec get gst 14
+ot ts_fb
+odec get gst 15
+ot ts_ai
+odec get gst 16
+ot ts_grd
+if gt get gst 11 0
+ot ts_gnc
+else
+if eq get gst 10 1
+ot ts_gco
+else
+ot ts_gno
+end
+end
+ot ts_ncd
+odec get gst 11
+ot ts_cb
+odec get gst 17
+ot ts_ca
+odec get gst 17
+ot ts_pt
+ohex64 get gst 20
+ot ts_nl
+r = write 1 gob 0 get gst 19
+if ne r long get gst 19
+fail 3 tio
+end
+end
+
+fn main to int
+ac = argcnt
+if and ne ac 3 ne ac 4
+fail 2 tuse
+end
+readspv 1
+verify_and_analyze
+compute_fnv64
+write_spv 2
+if eq ac 4
+build_cert
+write_cert 3
+end
+emit_summary
+ret 0
+end
