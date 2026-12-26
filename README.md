@@ -44,4 +44,4 @@ A successful run ends with `OMEGA-SPIRV GATE PASS` and exits `0`. Any hash misma
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](LICENSE).

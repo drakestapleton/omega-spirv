@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/helix/egraph_opt.om: Phase 2 Verified Equality-Saturation E-Graph Optimizer (pure OM-2).
 note Models HelixKernelIR.lean (opcodes 1..10, rules 1..12) with union-find e-classes,
 note equality saturation, GB10 SM121 cost-model extraction, and FULL structural EGP2 proof

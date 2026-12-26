@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note seed/helix/dual_checker.om: Phase 2 Standalone Structural Pure-Omega Dual-Checker Trust Anchor.
 note Compiled strictly by Strand A (seed/out/omc) with ZERO shared code with egraph_opt.om,
 note Lean 4, or protocol/uor-gpu.

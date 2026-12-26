@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 # gate.sh: Fail-closed host verification gate for omega-spirv.
 # Auto-detects x86_64 (runs AArch64 binaries via qemu-aarch64-static, x86linux natively)
 # vs native aarch64. Never claims physical GPU silicon qualification.

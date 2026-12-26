@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+note SPDX-License-Identifier: MIT
 note val.om: pure seeded-Omega SPIR-V binary validator (replaces external spirv-val).
 note Checks header, framing, profile capabilities/memory-model/decorations (opencl2.2 vs vulkan1.1),
 note SSA result-ID uniqueness and bounds, OpEntryPoint target, and function/CFG block structure.

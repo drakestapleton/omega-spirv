@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+note SPDX-License-Identifier: MIT
 note run.om: pure seeded-Omega SPIR-V compute binary executor (replaces Vulkan/lavapipe).
 note Decodes and executes SPIR-V 1.3 Vulkan Shader (GLCompute) and SPIR-V 1.0 OpenCL Kernel
 note binary modules directly in seeded Omega with exact IEEE binary32 arithmetic (0 ulp, no FMA).

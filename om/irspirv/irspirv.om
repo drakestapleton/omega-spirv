@@ -1,4 +1,4 @@
-note SPDX-License-Identifier: Apache-2.0
+note SPDX-License-Identifier: MIT
 note OSC IR v1 scalar to SPIR-V 1.0 OpenCL Kernel; all translation is seeded Omega.
 note Wire authority spec/one-layer-format.md; semantic referee src/compiler/osc_interp.c.
 note SPIR-V opcode authority registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
